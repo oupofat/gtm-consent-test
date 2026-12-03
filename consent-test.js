@@ -100,8 +100,54 @@ async function runOnce(mode) {
 
   const activeGroups = await page.evaluate(() => window.OnetrustActiveGroups || '(not set)');
   await page.screenshot({ path: path.join(SHOT_DIR, `opted-${mode}.png`) });
+  // every cookie in this browser session, first party and third party
+  const cookies = (await context.cookies()).map(c => ({ name: c.name, domain: c.domain.replace(/^\./, '') }));
   await browser.close();
-  return { hosts, activeGroups };
+  return { hosts, activeGroups, cookies };
+}
+
+// First party cookies that ad tags set on ajc.com itself, by cookie name
+const AD_COOKIE_NAMES = {
+  'Meta / Facebook': [/^_fbp$/, /^_fbc$/],
+  'TikTok': [/^_ttp$/, /^ttcsid/, /^_tt_enable_cookie$/],
+  'Reddit': [/^_rdt_uuid$/, /^_rdt_cid$/],
+  'Twitter / X': [/^_twclid$/, /^twclid$/],
+  'LinkedIn': [/^li_fat_id$/, /^_li_/],
+  'Google Ads': [/^_gcl_/],
+};
+
+// Which tag a cookie belongs to: by name first, then by the domain that set it
+function cookieOwner(c) {
+  for (const [name, pats] of Object.entries(AD_COOKIE_NAMES)) {
+    if (pats.some(p => p.test(c.name))) return name;
+  }
+  for (const [name, list] of Object.entries({ ...GATED, ...KNOWN_UNGATED })) {
+    if (matches(c.domain, list)) return name;
+  }
+  return null;
+}
+
+function cookieReport(optIn, optOut) {
+  const key = c => `${c.name}|${c.domain}`;
+  const inKeys = new Set(optIn.cookies.map(key));
+  const outKeys = new Set(optOut.cookies.map(key));
+  const all = new Map();
+  [...optIn.cookies, ...optOut.cookies].forEach(c => all.set(key(c), c));
+  const ad = [], other = [];
+  for (const [k, c] of all) {
+    const row = {
+      cookie: c.name,
+      domain: c.domain,
+      tag: cookieOwner(c),
+      'opted in': inKeys.has(k) ? 'set' : '-',
+      'opted out': outKeys.has(k) ? 'set' : '-',
+    };
+    (row.tag ? ad : other).push(row);
+  }
+  const sort = (a, b) => (a.tag || '').localeCompare(b.tag || '') || a.domain.localeCompare(b.domain) || a.cookie.localeCompare(b.cookie);
+  ad.sort(sort);
+  other.sort(sort);
+  return { ad, other };
 }
 
 function printRun(label, run) {
@@ -142,6 +188,13 @@ function printRun(label, run) {
     console.log(`  ${name}: ${list.length ? 'fired when opted out' : 'not seen'}`);
   }
 
+  // cookies
+  const cookies = cookieReport(optIn, optOut);
+  const adCookiesLeft = cookies.ad.filter(r => r['opted out'] === 'set' && !Object.keys(KNOWN_UNGATED).includes(r.tag));
+  console.log('\n=== AD COOKIES (should NOT be set when opted out) ===');
+  console.table(cookies.ad);
+  console.log(`\nOther cookies (ajc.com, OneTrust, analytics, ad stack outside GTM): ${cookies.other.length}. Full list in the results file.`);
+
   // everything else that showed up opted in but went away opted out
   const dropped = [...optIn.hosts].filter(h => !optOut.hosts.has(h)).sort();
   console.log('\n=== Other hosts seen opted IN but NOT opted OUT ===');
@@ -156,6 +209,8 @@ function printRun(label, run) {
     optedIn: { activeGroups: optIn.activeGroups, hosts: [...optIn.hosts].sort() },
     optedOut: { activeGroups: optOut.activeGroups, hosts: [...optOut.hosts].sort() },
     results: rows,
+    adCookies: cookies.ad,
+    otherCookies: cookies.other,
   }, null, 2));
 
   console.log(`\nFull host lists saved to ${outFile}`);
@@ -182,12 +237,33 @@ function printRun(label, run) {
       ``,
       failures ? `**${failures} gated tag group(s) fired when opted out.**` : `**No gated ad tags fired when opted out.**`,
       ``,
+      `### Ad cookies`,
+      `Cookies from the gated ad tags. When opted out, these should not be set.`,
+      ``,
+      `| Cookie | Domain | Tag | Opted in | Opted out | Result |`,
+      `|---|---|---|---|---|---|`,
+      ...cookies.ad.map(r => {
+        const ungated = Object.keys(KNOWN_UNGATED).includes(r.tag);
+        const res = r['opted out'] !== 'set' ? '✅ blocked' : ungated ? 'set (known ungated)' : '❌ set when opted out';
+        return `| \`${r.cookie}\` | ${r.domain} | ${r.tag} | ${r['opted in']} | ${r['opted out']} | ${res} |`;
+      }),
+      ``,
+      adCookiesLeft.length ? `**${adCookiesLeft.length} ad cookie(s) set when opted out.**` : `**No ad cookies set when opted out.**`,
+      ``,
+      `<details><summary>All other cookies (${cookies.other.length}): ajc.com, OneTrust, analytics, ad stack outside GTM</summary>`,
+      ``,
+      `| Cookie | Domain | Opted in | Opted out |`,
+      `|---|---|---|---|`,
+      ...cookies.other.map(r => `| \`${r.cookie}\` | ${r.domain} | ${r['opted in']} | ${r['opted out']} |`),
+      ``,
+      `</details>`,
+      ``,
       `Full host lists and screenshots are in the run's Artifacts.`,
     ].join('\n');
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md + '\n');
   }
   console.log(failures ? `\n${failures} gated tag group(s) fired when opted out.` : '\nNo gated ad tags fired when opted out.');
-  process.exit(failures ? 1 : 0);
+  process.exit(failures || adCookiesLeft.length ? 1 : 0);
 })().catch(err => {
   console.error('Test failed to run:', err.message);
   process.exit(2);

@@ -20,7 +20,8 @@ A red X on the run means at least one gated ad tag fired when opted out.
    * ✅ PASS: fired opted in, didn't fire opted out.
    * ❌ FAIL: fired when opted out.
    * "not seen either way": that tag doesn't load on this page, or its host list needs adjusting.
-3. **Known ungated** lists tags we already know aren't gated yet (some Floodlight tags and Pressboard). These are for information only.
+4. **Ad cookies** lists every cookie set by the gated ad tags. ✅ blocked means it was not set when opted out. ❌ means it was still set.
+5. **Known ungated** lists tags we already know aren't gated yet (some Floodlight tags and Pressboard). These are for information only.
 
 ## Before and after
 
