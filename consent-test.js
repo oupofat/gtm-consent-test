@@ -87,11 +87,27 @@ async function runOnce(mode) {
   // Step 2: reload with that consent saved, and record every request from here on
   const hosts = new Set();
   const counts = {};
+  const requests = []; // { url, host, frameUrl, inMainFrame }
+
+  // Chrome's own record of which script or page started each request
+  const urlInitiator = {};
+  const idInitiator = {};
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Network.enable');
+  cdp.on('Network.requestWillBeSent', p => {
+    // a redirect keeps the same requestId, so it inherits the first hop's initiator
+    if (!idInitiator[p.requestId]) idInitiator[p.requestId] = initiatorUrl(p.initiator);
+    if (idInitiator[p.requestId] && !urlInitiator[p.request.url]) urlInitiator[p.request.url] = idInitiator[p.requestId];
+  });
+
   page.on('request', req => {
     try {
       const h = new URL(req.url()).hostname;
       hosts.add(h);
       counts[h] = (counts[h] || 0) + 1;
+      const frame = req.frame();
+      const inMainFrame = frame === page.mainFrame();
+      requests.push({ url: req.url(), host: h, frameUrl: inMainFrame ? '' : frame.url(), inMainFrame });
     } catch (_) {}
   });
   await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 });
@@ -104,13 +120,151 @@ async function runOnce(mode) {
   await page.waitForTimeout(Math.max(0, WAIT_SECONDS - 5) * 1000);
 
   const activeGroups = await page.evaluate(() => window.OnetrustActiveGroups || '(not set)');
+  const signals = await readPrivacySignals(page);
   await page.screenshot({ path: path.join(SHOT_DIR, `opted-${mode}.png`) });
   // every cookie in this browser session, first party and third party
   const rawCookies = await context.cookies();
   const cookies = rawCookies.map(c => ({ name: c.name, domain: c.domain.replace(/^\./, '') }));
   const saved = readSavedConsent(rawCookies);
   await browser.close();
-  return { hosts, counts, activeGroups, cookies, saved };
+  const loaders = attributeRequests(requests, urlInitiator);
+  return { hosts, counts, activeGroups, cookies, saved, signals, loaders };
+}
+
+// ---------- what loaded each request ----------
+// The script (or page) at the top of Chrome's initiator record
+function initiatorUrl(init) {
+  if (!init) return '';
+  let stack = init.stack;
+  while (stack) {
+    const f = (stack.callFrames || []).find(cf => cf.url && !cf.url.startsWith('chrome-extension'));
+    if (f) return f.url;
+    stack = stack.parent;
+  }
+  return init.url || '';
+}
+
+// A readable name for the script or iframe that loaded something
+function loaderName(url) {
+  let u;
+  try { u = new URL(url); } catch (_) { return url ? url.slice(0, 60) : 'unknown'; }
+  const h = u.hostname, p = u.pathname.toLowerCase();
+  if (h.endsWith('googletagmanager.com')) return p.includes('gtag') ? 'Google tag (gtag.js)' : 'Google Tag Manager';
+  if (h === 'securepubads.g.doubleclick.net' || h.endsWith('googletagservices.com')) return 'Google Ad Manager (GPT)';
+  if (h.endsWith('safeframe.googlesyndication.com') || h === 'tpc.googlesyndication.com' || p.includes('safeframe')) return 'Google ad creative (safeframe)';
+  if (h.endsWith('googlesyndication.com') || h.endsWith('doubleclick.net')) return 'Google ads (' + h + ')';
+  if (h.endsWith('aditude.io') || h.endsWith('aditude.cloud')) return 'Aditude (' + h + ')';
+  if (/prebid|pbjs/.test(p) || /prebid/.test(h)) return 'Prebid (' + h + p.split('/').pop() + ')';
+  if (h.endsWith('amazon-adsystem.com')) return 'Amazon ads (apstag)';
+  if (h.endsWith('cookielaw.org') || h.endsWith('onetrust.com')) return 'OneTrust';
+  if (matches(h, FIRST_PARTY) || h.endsWith('arc-cdn.net')) return 'AJC site code (' + (p.split('/').pop() || h) + ')';
+  return h;
+}
+
+// Labels that mean we've reached the thing that owns the request
+const ROOT_LABELS = /^(Google Tag Manager|Google tag|Google Ad Manager|Aditude|Prebid|Amazon ads|OneTrust|AJC site code)/;
+
+// For each host, which loader its requests came in through
+function attributeRequests(requests, urlInitiator) {
+  const strip = u => (u || '').split('#')[0];
+  const rootOf = (url) => {
+    let cur = strip(url), last = '', hops = 0;
+    while (cur && hops++ < 15) {
+      const name = loaderName(cur);
+      last = name;
+      if (ROOT_LABELS.test(name)) return name;
+      const parent = urlInitiator[cur];
+      if (!parent || strip(parent) === cur) break;
+      cur = strip(parent);
+    }
+    return last || 'unknown';
+  };
+  const byHost = {};
+  for (const r of requests) {
+    let via;
+    if (!r.inMainFrame) {
+      via = r.frameUrl && r.frameUrl !== 'about:blank' ? 'iframe: ' + rootOf(r.frameUrl) : 'iframe (blank, ad slot or sync)';
+    } else {
+      const direct = urlInitiator[strip(r.url)];
+      via = direct ? rootOf(direct) : 'page (no script recorded)';
+    }
+    byHost[r.host] = byHost[r.host] || {};
+    byHost[r.host][via] = (byHost[r.host][via] || 0) + 1;
+  }
+  return byHost;
+}
+
+// Top loaders for a set of hosts, as "Google Ad Manager (GPT) 120, iframe: ... 4"
+function topLoaders(loaders, hosts, n = 2) {
+  const total = {};
+  for (const h of hosts) for (const [via, c] of Object.entries(loaders[h] || {})) total[via] = (total[via] || 0) + c;
+  return Object.entries(total).sort((a, b) => b[1] - a[1]).slice(0, n).map(([via, c]) => `${via} (${c})`).join('; ') || 'unknown';
+}
+
+// ---------- privacy signals the ad stack can read ----------
+async function readPrivacySignals(page) {
+  return page.evaluate(async () => {
+    const call = (fn, args) => new Promise(resolve => {
+      let done = false;
+      try {
+        fn(...args, (data, ok) => { done = true; resolve({ data, ok }); });
+      } catch (e) { resolve({ error: String(e) }); }
+      setTimeout(() => { if (!done) resolve({ timeout: true }); }, 3000);
+    });
+    const out = {};
+    out.usp = typeof window.__uspapi === 'function' ? await call(window.__uspapi, ['getUSPData', 1]) : null;
+    out.gpp = typeof window.__gpp === 'function' ? await call(window.__gpp, ['ping']) : null;
+    out.tcf = typeof window.__tcfapi === 'function';
+    const names = window._pbjsGlobals || (window.pbjs ? ['pbjs'] : []);
+    out.prebid = names.map(n => {
+      const p = window[n];
+      if (!p || typeof p.getConfig !== 'function') return { name: n, loaded: false };
+      const us = p.getConfig('userSync') || {};
+      return {
+        name: n, loaded: true, version: p.version,
+        consentManagement: p.getConfig('consentManagement') || null,
+        userSyncEnabled: us.syncEnabled !== false,
+      };
+    });
+    out.gpt = !!(window.googletag && window.googletag.apiReady);
+    out.gpc = navigator.globalPrivacyControl === true;
+    return JSON.parse(JSON.stringify(out));
+  });
+}
+
+// Plain language rows for the signals table
+function signalRows(optIn, optOut) {
+  const usp = s => {
+    if (!s.usp) return 'not on page';
+    const str = s.usp.data && s.usp.data.uspString;
+    if (!str) return s.usp.timeout ? 'no answer' : 'no string';
+    const flag = str[2];
+    return `${str} (${flag === 'Y' ? 'says opted out' : flag === 'N' ? 'says NOT opted out' : 'not applicable'})`;
+  };
+  const gpp = s => {
+    if (!s.gpp) return 'not on page';
+    const d = s.gpp.data || {};
+    if (s.gpp.timeout) return 'no answer';
+    const str = d.gppString || '';
+    const secs = (d.applicableSections || []).join(',');
+    return str ? `${str.length > 40 ? str.slice(0, 40) + '…' : str} (sections ${secs || 'none'})` : `empty (sections ${secs || 'none'})`;
+  };
+  const prebid = s => {
+    if (!s.prebid.length) return 'not found';
+    return s.prebid.map(p => {
+      if (!p.loaded) return `${p.name}: not loaded`;
+      const cm = p.consentManagement;
+      const cmText = cm ? 'consent module: ' + Object.keys(cm).filter(k => k !== 'cmpApi').join('/') : 'no consent module';
+      return `${p.name} ${p.version || ''}, ${cmText}, user sync ${p.userSyncEnabled ? 'on' : 'off'}`;
+    }).join('; ');
+  };
+  return [
+    { signal: 'US Privacy string (__uspapi)', in: usp(optIn.signals), out: usp(optOut.signals), why: 'Older CCPA signal. Third character Y means opted out of sale.' },
+    { signal: 'GPP (__gpp)', in: gpp(optIn.signals), out: gpp(optOut.signals), why: 'Current US privacy signal that Prebid and Google read.' },
+    { signal: 'TCF (__tcfapi)', in: optIn.signals.tcf ? 'present' : 'not on page', out: optOut.signals.tcf ? 'present' : 'not on page', why: 'EU signal. Not expected for US visitors.' },
+    { signal: 'Prebid', in: prebid(optIn.signals), out: prebid(optOut.signals), why: 'Header bidding. Needs a consent module to pass the opt out to bidders.' },
+    { signal: 'Google Ad Manager (GPT)', in: optIn.signals.gpt ? 'loaded' : 'not found', out: optOut.signals.gpt ? 'loaded' : 'not found', why: 'Reads GPP or US Privacy if the page passes it.' },
+  ];
 }
 
 // OneTrust saves the visitor's choice in the OptanonConsent cookie,
@@ -235,6 +389,8 @@ function stillRunning(optOut) {
   const order = Object.keys(VENDORS);
   const vendors = Object.values(byVendor).sort((a, b) =>
     order.indexOf(a.category) - order.indexOf(b.category) || a.vendor.localeCompare(b.vendor));
+  for (const v of vendors) v.loadedBy = topLoaders(optOut.loaders, v.hosts);
+  for (const u of unlabeled) u.loadedBy = topLoaders(optOut.loaders, [u.host], 1);
   return { vendors, unlabeled };
 }
 
@@ -326,8 +482,9 @@ function savedConsentRows(optIn, optOut) {
     if (firedOut) { result = 'FAIL (fired when opted out)'; failures++; }
     else if (firedIn) result = 'PASS';
     else result = 'not seen either way (may not load on this page)';
-    rows.push({ tag: name, 'opted in': firedIn ? 'fired' : '-', 'opted out': firedOut ? 'fired' : '-', result });
-    if (firedOut) console.log(`  ${name} hosts when opted out: ${outGated[name].join(', ')}`);
+    const loadedBy = firedOut ? topLoaders(optOut.loaders, outGated[name]) : '';
+    rows.push({ tag: name, 'opted in': firedIn ? 'fired' : '-', 'opted out': firedOut ? 'fired' : '-', result, 'loaded by (opted out)': loadedBy });
+    if (firedOut) console.log(`  ${name} hosts when opted out: ${outGated[name].join(', ')}  <- ${loadedBy}`);
   }
   console.table(rows);
 
@@ -346,8 +503,12 @@ function savedConsentRows(optIn, optOut) {
   // everything else still running when opted out
   const extra = stillRunning(optOut);
   console.log('\n=== STILL RUNNING WHEN OPTED OUT (outside this GTM change) ===');
-  console.table(extra.vendors.map(v => ({ category: v.category, vendor: v.vendor, requests: v.requests, cookies: v.cookies.length })));
+  console.table(extra.vendors.map(v => ({ category: v.category, vendor: v.vendor, requests: v.requests, cookies: v.cookies.length, 'loaded by': v.loadedBy })));
   console.log(`Unlabeled third party hosts: ${extra.unlabeled.length}. Full list in the results file.`);
+
+  const sigRows = signalRows(optIn, optOut);
+  console.log('\n=== PRIVACY SIGNALS THE AD STACK CAN READ ===');
+  console.table(sigRows.map(r => ({ signal: r.signal, 'opted in': r.in, 'opted out': r.out })));
 
   // everything else that showed up opted in but went away opted out
   const dropped = [...optIn.hosts].filter(h => !optOut.hosts.has(h)).sort();
@@ -366,18 +527,23 @@ function savedConsentRows(optIn, optOut) {
     adCookies: cookies.ad,
     otherCookies: cookies.other,
     stillRunningWhenOptedOut: extra,
+    privacySignals: { optedIn: optIn.signals, optedOut: optOut.signals },
+    loadedByHostWhenOptedOut: optOut.loaders,
   }, null, 2));
 
   console.log(`\nFull host lists saved to ${outFile}`);
 
   // One CSV with every section, for Excel
-  const csvRows = [['Section', 'Name', 'Domain or host', 'Tag or vendor', 'Category', 'Opted in', 'Opted out', 'Requests when opted out', 'Result']];
+  const csvRows = [['Section', 'Name', 'Domain or host', 'Tag or vendor', 'Category', 'Opted in', 'Opted out', 'Requests when opted out', 'Result', 'Loaded by (opted out)']];
   for (const r of savedConsentRows(optIn, optOut)) {
-    csvRows.push(['Saved consent', r.group, 'OptanonConsent cookie', r.name, 'OneTrust', r['opted in'], r['opted out'], '', r.check.replace(/^[^a-z]+/i, '')]);
+    csvRows.push(['Saved consent', r.group, 'OptanonConsent cookie', r.name, 'OneTrust', r['opted in'], r['opted out'], '', r.check.replace(/^[^a-z]+/i, ''), '']);
+  }
+  for (const r of sigRows) {
+    csvRows.push(['Privacy signal', r.signal, '', '', 'Signal', r.in, r.out, '', r.why, '']);
   }
   for (const r of rows) {
     const hostsOut = outGated[r.tag].join(' ');
-    csvRows.push(['Gated ad tag', r.tag, hostsOut || inGated[r.tag].join(' '), r.tag, 'GTM ad tag', r['opted in'], r['opted out'], '', r.result]);
+    csvRows.push(['Gated ad tag', r.tag, hostsOut || inGated[r.tag].join(' '), r.tag, 'GTM ad tag', r['opted in'], r['opted out'], '', r.result, r['loaded by (opted out)'] || '']);
   }
   for (const [name, list] of Object.entries(outUngated)) {
     csvRows.push(['Known ungated', name, list.join(' '), name, 'GTM tag (not gated yet)', '', list.length ? 'fired' : '-', '', 'info only']);
@@ -388,10 +554,10 @@ function savedConsentRows(optIn, optOut) {
     csvRows.push(['Ad cookie', r.cookie, r.domain, r.tag, 'GTM ad tag', r['opted in'], r['opted out'], '', res]);
   }
   for (const v of extra.vendors) {
-    csvRows.push(['Still running when opted out', v.vendor, v.hosts.join(' '), v.vendor, v.category, '', 'called', v.requests, v.cookies.length ? 'cookies: ' + v.cookies.join(' ') : 'no cookies']);
+    csvRows.push(['Still running when opted out', v.vendor, v.hosts.join(' '), v.vendor, v.category, '', 'called', v.requests, v.cookies.length ? 'cookies: ' + v.cookies.join(' ') : 'no cookies', v.loadedBy]);
   }
   for (const u of extra.unlabeled) {
-    csvRows.push(['Unlabeled third party', u.host, u.host, '', 'Unlabeled', '', 'called', u.requests, '']);
+    csvRows.push(['Unlabeled third party', u.host, u.host, '', 'Unlabeled', '', 'called', u.requests, '', u.loadedBy]);
   }
   for (const r of cookies.other) {
     csvRows.push(['Other cookie', r.cookie, r.domain, '', 'Other', r['opted in'], r['opted out'], '', '']);
@@ -428,10 +594,17 @@ function savedConsentRows(optIn, optOut) {
       ``,
       `Banner marked as answered (OptanonAlertBoxClosed): opted in ${optIn.saved.bannerClosed ? 'yes' : 'no'}, opted out ${optOut.saved.bannerClosed ? 'yes' : 'no'}`,
       ``,
-      `### Gated ad tags`,
-      `| Tag | Opted in | Opted out | Result |`,
+      `### Privacy signals the ad stack can read`,
+      `How the opt out gets passed to ad tech. If these don't change when opted out, the ad stack has no way to know.`,
+      ``,
+      `| Signal | Opted in | Opted out | What it is |`,
       `|---|---|---|---|`,
-      ...rows.map(r => `| ${r.tag} | ${r['opted in']} | ${r['opted out']} | ${r.result.startsWith('FAIL') ? '❌ ' : r.result === 'PASS' ? '✅ ' : ''}${r.result} |`),
+      ...sigRows.map(r => `| ${r.signal} | ${r.in} | ${r.out} | ${r.why} |`),
+      ``,
+      `### Gated ad tags`,
+      `| Tag | Opted in | Opted out | Result | Loaded by (opted out) |`,
+      `|---|---|---|---|---|`,
+      ...rows.map(r => `| ${r.tag} | ${r['opted in']} | ${r['opted out']} | ${r.result.startsWith('FAIL') ? '❌ ' : r.result === 'PASS' ? '✅ ' : ''}${r.result} | ${r['loaded by (opted out)'] || '-'} |`),
       ``,
       `### Known ungated (info only)`,
       ...Object.entries(outUngated).map(([n, l]) => `* ${n}: ${l.length ? 'fired when opted out' : 'not seen'}`),
@@ -462,15 +635,17 @@ function savedConsentRows(optIn, optOut) {
       `### Still running when opted out (outside this GTM change)`,
       `Third party vendors that were still called after opting out of everything. These aren't part of the GTM change, and some may be allowed (for example, ads can still serve without personalization). This is a list to review, not a list of violations.`,
       ``,
-      `| Category | Vendor | Requests | Cookies set |`,
-      `|---|---|---|---|`,
-      ...extra.vendors.map(v => `| ${v.category} | ${v.vendor} | ${v.requests} | ${v.cookies.length ? v.cookies.map(c => '`' + c + '`').join(', ') : '-'} |`),
+      `**Loaded by** shows what brought each vendor onto the page: a script (like Google Tag Manager, Google Ad Manager, Prebid or AJC site code) or an iframe.`,
+      ``,
+      `| Category | Vendor | Requests | Cookies set | Loaded by |`,
+      `|---|---|---|---|---|`,
+      ...extra.vendors.map(v => `| ${v.category} | ${v.vendor} | ${v.requests} | ${v.cookies.length ? v.cookies.map(c => '`' + c + '`').join(', ') : '-'} | ${v.loadedBy} |`),
       ``,
       `<details><summary>Unlabeled third party hosts (${extra.unlabeled.length}): CDNs, fonts, video, and anything not in the vendor list</summary>`,
       ``,
-      `| Host | Requests |`,
-      `|---|---|`,
-      ...extra.unlabeled.map(u => `| ${u.host} | ${u.requests} |`),
+      `| Host | Requests | Loaded by |`,
+      `|---|---|---|`,
+      ...extra.unlabeled.map(u => `| ${u.host} | ${u.requests} | ${u.loadedBy} |`),
       ``,
       `</details>`,
       ``,
