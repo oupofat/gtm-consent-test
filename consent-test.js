@@ -86,8 +86,13 @@ async function runOnce(mode) {
 
   // Step 2: reload with that consent saved, and record every request from here on
   const hosts = new Set();
+  const counts = {};
   page.on('request', req => {
-    try { hosts.add(new URL(req.url()).hostname); } catch (_) {}
+    try {
+      const h = new URL(req.url()).hostname;
+      hosts.add(h);
+      counts[h] = (counts[h] || 0) + 1;
+    } catch (_) {}
   });
   await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 });
 
@@ -103,7 +108,105 @@ async function runOnce(mode) {
   // every cookie in this browser session, first party and third party
   const cookies = (await context.cookies()).map(c => ({ name: c.name, domain: c.domain.replace(/^\./, '') }));
   await browser.close();
-  return { hosts, activeGroups, cookies };
+  return { hosts, counts, activeGroups, cookies };
+}
+
+// ---------- everything else on the page ----------
+// AJC's own sites and the consent tool itself; never flagged
+const FIRST_PARTY = ['ajc.com', 'uatl.com', 'dawgnation.com', 'accessatlanta.com', 'arcpublishing.com', 'cookielaw.org', 'onetrust.com', 'localhost'];
+
+// Known vendors, so the list below shows names instead of only hosts.
+// Anything not listed here still shows up, under "Unlabeled".
+const VENDORS = {
+  'Ad serving': {
+    'Google Ad Manager / AdSense': ['doubleclick.net', 'googlesyndication.com', 'googletagservices.com', 'adtrafficquality.google', '2mdn.net', 'imasdk.googleapis.com'],
+    'Amazon ads': ['amazon-adsystem.com'],
+    'FreeWheel': ['fwmrm.net'],
+    'SpringServe': ['springserve.com'],
+    'Nativo': ['ntv.io'],
+  },
+  'Header bidding / cookie sync': {
+    'Magnite (Rubicon)': ['rubiconproject.com'],
+    'OpenX': ['openx.net'],
+    'PubMatic': ['pubmatic.com'],
+    'Index Exchange': ['casalemedia.com', 'indexww.com'],
+    'Xandr': ['adnxs.com'],
+    'Criteo': ['criteo.com', 'criteo.net'],
+    'The Trade Desk': ['adsrvr.org'],
+    'TripleLift': ['3lift.com'],
+    'Sovrn': ['lijit.com'],
+    '33Across': ['33across.com', 'tynt.com'],
+    'Sonobi': ['sonobi.com'],
+    'GumGum': ['gumgum.com'],
+    'Seedtag': ['seedtag.com'],
+    'Sharethrough': ['sharethrough.com'],
+    'Equativ (Smart AdServer)': ['smartadserver.com'],
+    'Yahoo': ['analytics.yahoo.com', 'ads.yahoo.com'],
+    'Adform': ['adform.net'],
+    'BidSwitch': ['bidswitch.net'],
+    'LiveIntent': ['liadm.com', 'liveintent.com'],
+    'Media.net': ['media.net'],
+    'Rakuten (rfihub)': ['rfihub.com'],
+    'Basis (SiteScout)': ['sitescout.com'],
+    'Epsilon (Dotomi)': ['dotomi.com'],
+    'Improve Digital': ['360yield.com'],
+    'RTB House': ['creativecdn.com'],
+    'StackAdapt': ['stackadapt.com'],
+    'Unruly': ['unrulymedia.com'],
+    'OneTag': ['onetag-sys.com'],
+    'Kueez': ['kueezrtb.com'],
+    'Ogury (Presage)': ['presage.io'],
+    'Smaato': ['smaato.net'],
+    'Sparteo': ['sparteo.com'],
+    'Rich Audience': ['richaudience.com'],
+    'LoopMe': ['loopme.me'],
+    'Beeswax (bidr)': ['bidr.io'],
+    'RhythmOne (1rx)': ['1rx.io'],
+    'Adelphic (ipredictive)': ['ipredictive.com'],
+  },
+  'Analytics / measurement': {
+    'Google Analytics': ['google-analytics.com', 'analytics.google.com'],
+    'Amplitude': ['amplitude.com'],
+    'Marfeel': ['marfeel.com'],
+    'Chartbeat': ['chartbeat.com', 'chartbeat.net'],
+    'Comscore': ['scorecardresearch.com'],
+    'Piano': ['piano.io', 'tinypass.com', 'cxense.com'],
+  },
+};
+
+function vendorOf(host) {
+  for (const [category, vendors] of Object.entries(VENDORS)) {
+    for (const [name, list] of Object.entries(vendors)) {
+      if (matches(host, list)) return { category, name };
+    }
+  }
+  return null;
+}
+
+// Third party hosts called (and cookies set) when opted out, outside the gated GTM tags
+function stillRunning(optOut) {
+  const covered = [...Object.values(GATED), ...Object.values(KNOWN_UNGATED)].flat();
+  const byVendor = {};
+  const unlabeled = [];
+  for (const host of [...optOut.hosts].sort()) {
+    if (matches(host, FIRST_PARTY) || matches(host, covered)) continue;
+    const v = vendorOf(host);
+    if (!v) { unlabeled.push({ host, requests: optOut.counts[host] || 0 }); continue; }
+    const k = `${v.category}|${v.name}`;
+    byVendor[k] = byVendor[k] || { category: v.category, vendor: v.name, hosts: [], requests: 0, cookies: [] };
+    byVendor[k].hosts.push(host);
+    byVendor[k].requests += optOut.counts[host] || 0;
+  }
+  for (const c of optOut.cookies) {
+    const v = vendorOf(c.domain);
+    if (!v) continue;
+    const k = `${v.category}|${v.name}`;
+    if (byVendor[k]) byVendor[k].cookies.push(c.name);
+  }
+  const order = Object.keys(VENDORS);
+  const vendors = Object.values(byVendor).sort((a, b) =>
+    order.indexOf(a.category) - order.indexOf(b.category) || a.vendor.localeCompare(b.vendor));
+  return { vendors, unlabeled };
 }
 
 // First party cookies that ad tags set on ajc.com itself, by cookie name
@@ -195,6 +298,12 @@ function printRun(label, run) {
   console.table(cookies.ad);
   console.log(`\nOther cookies (ajc.com, OneTrust, analytics, ad stack outside GTM): ${cookies.other.length}. Full list in the results file.`);
 
+  // everything else still running when opted out
+  const extra = stillRunning(optOut);
+  console.log('\n=== STILL RUNNING WHEN OPTED OUT (outside this GTM change) ===');
+  console.table(extra.vendors.map(v => ({ category: v.category, vendor: v.vendor, requests: v.requests, cookies: v.cookies.length })));
+  console.log(`Unlabeled third party hosts: ${extra.unlabeled.length}. Full list in the results file.`);
+
   // everything else that showed up opted in but went away opted out
   const dropped = [...optIn.hosts].filter(h => !optOut.hosts.has(h)).sort();
   console.log('\n=== Other hosts seen opted IN but NOT opted OUT ===');
@@ -211,6 +320,7 @@ function printRun(label, run) {
     results: rows,
     adCookies: cookies.ad,
     otherCookies: cookies.other,
+    stillRunningWhenOptedOut: extra,
   }, null, 2));
 
   console.log(`\nFull host lists saved to ${outFile}`);
@@ -255,6 +365,21 @@ function printRun(label, run) {
       `| Cookie | Domain | Opted in | Opted out |`,
       `|---|---|---|---|`,
       ...cookies.other.map(r => `| \`${r.cookie}\` | ${r.domain} | ${r['opted in']} | ${r['opted out']} |`),
+      ``,
+      `</details>`,
+      ``,
+      `### Still running when opted out (outside this GTM change)`,
+      `Third party vendors that were still called after opting out of everything. These aren't part of the GTM change, and some may be allowed (for example, ads can still serve without personalization). This is a list to review, not a list of violations.`,
+      ``,
+      `| Category | Vendor | Requests | Cookies set |`,
+      `|---|---|---|---|`,
+      ...extra.vendors.map(v => `| ${v.category} | ${v.vendor} | ${v.requests} | ${v.cookies.length ? v.cookies.map(c => '`' + c + '`').join(', ') : '-'} |`),
+      ``,
+      `<details><summary>Unlabeled third party hosts (${extra.unlabeled.length}): CDNs, fonts, video, and anything not in the vendor list</summary>`,
+      ``,
+      `| Host | Requests |`,
+      `|---|---|`,
+      ...extra.unlabeled.map(u => `| ${u.host} | ${u.requests} |`),
       ``,
       `</details>`,
       ``,
