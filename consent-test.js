@@ -112,7 +112,7 @@ const AD_COOKIE_NAMES = {
   'TikTok': [/^_ttp$/, /^ttcsid/, /^_tt_enable_cookie$/],
   'Reddit': [/^_rdt_uuid$/, /^_rdt_cid$/],
   'Twitter / X': [/^_twclid$/, /^twclid$/],
-  'LinkedIn': [/^li_fat_id$/, /^_li_/],
+  'LinkedIn': [/^li_fat_id$/],
   'Google Ads': [/^_gcl_/],
 };
 
