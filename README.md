@@ -16,13 +16,14 @@ A red X on the run means at least one gated ad tag fired when opted out.
 ## Reading the results
 
 1. **OnetrustActiveGroups** shows which consent groups were on. When opted in, Targeting (4xOT) should be on. When opted out, it should be off.
-2. **Gated ad tags:**
+2. **Saved consent** reads the `OptanonConsent` cookie, where OneTrust stores the visitor's choice. When opted out, every category should be saved as off except Strictly Necessary (1xOT).
+3. **Gated ad tags:**
    * ✅ PASS: fired opted in, didn't fire opted out.
    * ❌ FAIL: fired when opted out.
    * "not seen either way": that tag doesn't load on this page, or its host list needs adjusting.
-3. **Ad cookies** lists every cookie set by the gated ad tags. ✅ blocked means it was not set when opted out. ❌ means it was still set.
-4. **Known ungated** lists tags we already know aren't gated yet (some Floodlight tags and Pressboard). These are for information only.
-5. **Still running when opted out** lists every other third party vendor that was still called after opting out, grouped as ad serving, header bidding and cookie sync, or analytics. These are outside this GTM change. Some may be allowed, so treat it as a list to review. Hosts not in the vendor list show under **Unlabeled**.
+4. **Ad cookies** lists every cookie set by the gated ad tags. ✅ blocked means it was not set when opted out. ❌ means it was still set.
+5. **Known ungated** lists tags we already know aren't gated yet (some Floodlight tags and Pressboard). These are for information only.
+6. **Still running when opted out** lists every other third party vendor that was still called after opting out, grouped as ad serving, header bidding and cookie sync, or analytics. These are outside this GTM change. Some may be allowed, so treat it as a list to review. Hosts not in the vendor list show under **Unlabeled**.
 
 ## Before and after
 

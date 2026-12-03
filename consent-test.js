@@ -106,10 +106,39 @@ async function runOnce(mode) {
   const activeGroups = await page.evaluate(() => window.OnetrustActiveGroups || '(not set)');
   await page.screenshot({ path: path.join(SHOT_DIR, `opted-${mode}.png`) });
   // every cookie in this browser session, first party and third party
-  const cookies = (await context.cookies()).map(c => ({ name: c.name, domain: c.domain.replace(/^\./, '') }));
+  const rawCookies = await context.cookies();
+  const cookies = rawCookies.map(c => ({ name: c.name, domain: c.domain.replace(/^\./, '') }));
+  const saved = readSavedConsent(rawCookies);
   await browser.close();
-  return { hosts, counts, activeGroups, cookies };
+  return { hosts, counts, activeGroups, cookies, saved };
 }
+
+// OneTrust saves the visitor's choice in the OptanonConsent cookie,
+// as "groups=1xOT:1,2xOT:0,..." where 1 = on and 0 = off.
+function readSavedConsent(rawCookies) {
+  const oc = rawCookies.find(c => c.name === 'OptanonConsent');
+  const closed = rawCookies.find(c => c.name === 'OptanonAlertBoxClosed');
+  if (!oc) return { found: false, groups: {}, raw: '', bannerClosed: !!closed };
+  let value = oc.value;
+  try { value = decodeURIComponent(value); } catch (_) {}
+  const m = value.match(/(?:^|&)groups=([^&]*)/);
+  const groups = {};
+  if (m) {
+    for (const part of m[1].split(',')) {
+      const [id, state] = part.split(':');
+      if (id) groups[id] = state === '1' ? 'on' : state === '0' ? 'off' : state;
+    }
+  }
+  return { found: true, groups, raw: m ? m[1] : '', bannerClosed: !!closed };
+}
+
+// Known OneTrust group names on ajc.com
+const GROUP_NAMES = {
+  '1xOT': 'Strictly Necessary',
+  '2xOT': 'Performance',
+  '3xOT': 'Functional',
+  '4xOT': 'Targeting',
+};
 
 // ---------- everything else on the page ----------
 // AJC's own sites and the consent tool itself; never flagged
@@ -257,6 +286,22 @@ function printRun(label, run) {
   console.log(`\n=== ${label} ===`);
   console.log(`OnetrustActiveGroups: ${run.activeGroups}`);
   console.log(`Targeting (4xOT) active: ${String(run.activeGroups).includes('4xOT') ? 'YES' : 'NO'}`);
+  console.log(run.saved.found
+    ? `Saved in OptanonConsent cookie: ${run.saved.raw}`
+    : 'OptanonConsent cookie: NOT FOUND');
+}
+
+// Table of what OneTrust saved for each group, opted in vs opted out
+function savedConsentRows(optIn, optOut) {
+  const ids = [...new Set([...Object.keys(optIn.saved.groups), ...Object.keys(optOut.saved.groups)])].sort();
+  return ids.map(id => {
+    const inState = optIn.saved.groups[id] || '-';
+    const outState = optOut.saved.groups[id] || '-';
+    let check;
+    if (id === '1xOT') check = outState === 'on' ? '✅ on (always required)' : '⚠️ check';
+    else check = outState === 'off' ? '✅ saved as off' : outState === '-' ? 'not in cookie' : '❌ still on';
+    return { group: id, name: GROUP_NAMES[id] || '', 'opted in': inState, 'opted out': outState, check };
+  });
 }
 
 (async () => {
@@ -327,6 +372,9 @@ function printRun(label, run) {
 
   // One CSV with every section, for Excel
   const csvRows = [['Section', 'Name', 'Domain or host', 'Tag or vendor', 'Category', 'Opted in', 'Opted out', 'Requests when opted out', 'Result']];
+  for (const r of savedConsentRows(optIn, optOut)) {
+    csvRows.push(['Saved consent', r.group, 'OptanonConsent cookie', r.name, 'OneTrust', r['opted in'], r['opted out'], '', r.check.replace(/^[^a-z]+/i, '')]);
+  }
   for (const r of rows) {
     const hostsOut = outGated[r.tag].join(' ');
     csvRows.push(['Gated ad tag', r.tag, hostsOut || inGated[r.tag].join(' '), r.tag, 'GTM ad tag', r['opted in'], r['opted out'], '', r.result]);
@@ -368,6 +416,17 @@ function printRun(label, run) {
       `|---|---|---|`,
       `| Opted in | \`${optIn.activeGroups}\` | ${String(optIn.activeGroups).includes('4xOT') ? 'on' : 'off'} |`,
       `| Opted out | \`${optOut.activeGroups}\` | ${String(optOut.activeGroups).includes('4xOT') ? 'on' : 'off'} |`,
+      ``,
+      `### Saved consent (OptanonConsent cookie)`,
+      optOut.saved.found
+        ? `What OneTrust saved for each cookie category. Opted out should be off for everything except Strictly Necessary.`
+        : `**❌ The OptanonConsent cookie was not found in the opted out run, so the choice may not have been saved.**`,
+      ``,
+      `| Group | Category | Opted in | Opted out | Check |`,
+      `|---|---|---|---|---|`,
+      ...savedConsentRows(optIn, optOut).map(r => `| ${r.group} | ${r.name} | ${r['opted in']} | ${r['opted out']} | ${r.check} |`),
+      ``,
+      `Banner marked as answered (OptanonAlertBoxClosed): opted in ${optIn.saved.bannerClosed ? 'yes' : 'no'}, opted out ${optOut.saved.bannerClosed ? 'yes' : 'no'}`,
       ``,
       `### Gated ad tags`,
       `| Tag | Opted in | Opted out | Result |`,
