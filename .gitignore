@@ -2,3 +2,4 @@ node_modules/
 results-*.json
 screenshots/
 output.txt
+consent-report-*.csv

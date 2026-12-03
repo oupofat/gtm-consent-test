@@ -325,6 +325,38 @@ function printRun(label, run) {
 
   console.log(`\nFull host lists saved to ${outFile}`);
 
+  // One CSV with every section, for Excel
+  const csvRows = [['Section', 'Name', 'Domain or host', 'Tag or vendor', 'Category', 'Opted in', 'Opted out', 'Requests when opted out', 'Result']];
+  for (const r of rows) {
+    const hostsOut = outGated[r.tag].join(' ');
+    csvRows.push(['Gated ad tag', r.tag, hostsOut || inGated[r.tag].join(' '), r.tag, 'GTM ad tag', r['opted in'], r['opted out'], '', r.result]);
+  }
+  for (const [name, list] of Object.entries(outUngated)) {
+    csvRows.push(['Known ungated', name, list.join(' '), name, 'GTM tag (not gated yet)', '', list.length ? 'fired' : '-', '', 'info only']);
+  }
+  for (const r of cookies.ad) {
+    const ungated = Object.keys(KNOWN_UNGATED).includes(r.tag);
+    const res = r['opted out'] !== 'set' ? 'blocked' : ungated ? 'set (known ungated)' : 'set when opted out';
+    csvRows.push(['Ad cookie', r.cookie, r.domain, r.tag, 'GTM ad tag', r['opted in'], r['opted out'], '', res]);
+  }
+  for (const v of extra.vendors) {
+    csvRows.push(['Still running when opted out', v.vendor, v.hosts.join(' '), v.vendor, v.category, '', 'called', v.requests, v.cookies.length ? 'cookies: ' + v.cookies.join(' ') : 'no cookies']);
+  }
+  for (const u of extra.unlabeled) {
+    csvRows.push(['Unlabeled third party', u.host, u.host, '', 'Unlabeled', '', 'called', u.requests, '']);
+  }
+  for (const r of cookies.other) {
+    csvRows.push(['Other cookie', r.cookie, r.domain, '', 'Other', r['opted in'], r['opted out'], '', '']);
+  }
+  const csvCell = v => {
+    const s = String(v ?? '');
+    return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  const csvFile = path.join(__dirname, `consent-report-${stamp}.csv`);
+  // the BOM at the start makes Excel open it with the right characters
+  fs.writeFileSync(csvFile, '﻿' + csvRows.map(r => r.map(csvCell).join(',')).join('\r\n') + '\r\n');
+  console.log(`Spreadsheet saved to ${csvFile}`);
+
   // On GitHub Actions, also write a results table to the run's summary page
   if (process.env.GITHUB_STEP_SUMMARY) {
     const md = [
@@ -383,7 +415,7 @@ function printRun(label, run) {
       ``,
       `</details>`,
       ``,
-      `Full host lists and screenshots are in the run's Artifacts.`,
+      `**Download:** the spreadsheet (consent-report CSV, opens in Excel), full host lists and screenshots are in the run's Artifacts at the bottom of this page.`,
     ].join('\n');
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md + '\n');
   }
