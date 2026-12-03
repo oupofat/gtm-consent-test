@@ -132,16 +132,23 @@ async function runOnce(mode) {
 }
 
 // ---------- what loaded each request ----------
-// The script (or page) at the top of Chrome's initiator record
+// The script that started a request, from Chrome's initiator record.
+// Site code can wrap fetch / XHR (error monitoring does this), which puts the
+// site's own file on top of every call stack. So prefer the first frame from a
+// third party script; only fall back to the site's file when nothing else is there.
 function initiatorUrl(init) {
   if (!init) return '';
+  const frames = [];
   let stack = init.stack;
   while (stack) {
-    const f = (stack.callFrames || []).find(cf => cf.url && !cf.url.startsWith('chrome-extension'));
-    if (f) return f.url;
+    for (const cf of stack.callFrames || []) if (cf.url && !cf.url.startsWith('chrome-extension')) frames.push(cf.url);
     stack = stack.parent;
   }
-  return init.url || '';
+  const isFirstParty = u => {
+    try { const h = new URL(u).hostname; return matches(h, FIRST_PARTY) || h.endsWith('arc-cdn.net'); } catch (_) { return false; }
+  };
+  const thirdParty = frames.find(u => !isFirstParty(u));
+  return thirdParty || frames[0] || init.url || '';
 }
 
 // A readable name for the script or iframe that loaded something
@@ -186,7 +193,12 @@ function attributeRequests(requests, urlInitiator) {
       via = r.frameUrl && r.frameUrl !== 'about:blank' ? 'iframe: ' + rootOf(r.frameUrl) : 'iframe (blank, ad slot or sync)';
     } else {
       const direct = urlInitiator[strip(r.url)];
-      via = direct ? rootOf(direct) : 'page (no script recorded)';
+      if (!direct) via = 'page (no script recorded)';
+      else {
+        // show the owner, plus the script that actually sent it when that's different
+        const root = rootOf(direct), directName = loaderName(strip(direct));
+        via = directName === root ? root : `${root} > ${directName}`;
+      }
     }
     byHost[r.host] = byHost[r.host] || {};
     byHost[r.host][via] = (byHost[r.host][via] || 0) + 1;
