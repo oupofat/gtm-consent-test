@@ -16,8 +16,8 @@ A red X on the run means at least one gated ad tag fired when opted out.
 ## Reading the results
 
 1. **OnetrustActiveGroups** shows which consent groups were on. When opted in, Targeting (4xOT) should be on. When opted out, it should be off.
-2. **Privacy signals** shows the signals the ad stack can read to learn about the opt out: the US Privacy string, GPP, and Prebid's consent settings. If they don't change when opted out, the ad stack has no way to know.
-3. **Saved consent** reads the `OptanonConsent` cookie, where OneTrust stores the visitor's choice. When opted out, every category should be saved as off except Strictly Necessary (1xOT).
+2. **Saved consent** reads the `OptanonConsent` cookie, where OneTrust stores the visitor's choice. When opted out, every category should be saved as off except Strictly Necessary (1xOT).
+3. **Privacy signals** shows the signals the ad stack can read to learn about the opt out: the US Privacy string, GPP, and Prebid's consent settings. If they don't change when opted out, the ad stack has no way to know.
 4. **Gated ad tags:**
    * ✅ PASS: fired opted in, didn't fire opted out.
    * ❌ FAIL: fired when opted out.
