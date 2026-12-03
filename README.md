@@ -1,0 +1,44 @@
+# GTM consent test (ajc.com, GTM-WT4CBT7)
+
+Checks that the ad tags in the ajc.com GTM container respect OneTrust Targeting consent.
+
+It loads a page twice in a fresh browser, once opted in through OneTrust and once opted out. Then it reports which ad tags fired in each run.
+
+## Run it on GitHub (nothing to install)
+
+1. Open the **Actions** tab in this repo.
+2. Click **OneTrust consent test** on the left.
+3. Click **Run workflow**. Change the page or wait time if you want, then click the green **Run workflow** button.
+4. When the run finishes (a few minutes), click it to see the results table. Screenshots and the full host lists are under **Artifacts** at the bottom.
+
+A red X on the run means at least one gated ad tag fired when opted out.
+
+## Reading the results
+
+1. **OnetrustActiveGroups** shows which consent groups were on. When opted in, Targeting (4xOT) should be on. When opted out, it should be off.
+2. **Gated ad tags:**
+   * ✅ PASS: fired opted in, didn't fire opted out.
+   * ❌ FAIL: fired when opted out.
+   * "not seen either way": that tag doesn't load on this page, or its host list needs adjusting.
+3. **Known ungated** lists tags we already know aren't gated yet (some Floodlight tags and Pressboard). These are for information only.
+
+## Before and after
+
+* **Before the release:** outside California, the gated tags should FAIL, since that's the current bug.
+* **After the release:** they should PASS.
+
+GitHub's servers are in the US, but the state isn't known. The current live setup only applies consent in California, so "before" results can vary.
+
+## Notes
+
+* If the run says **OneTrust never loaded**, the site likely blocked GitHub's server. Check `screenshots/blocked-*.png` in the Artifacts.
+* Ad requests from outside GTM (Prebid, header bidding syncs) aren't part of this change, so they aren't checked.
+* The host list for each tag is at the top of `consent-test.js`. Some hosts (Rockerbox, MNTN, Twitter) are best guesses. If one shows "not seen either way" where it should load, check the opted in host list in the results file and update it.
+
+## Run it on your own computer (optional)
+
+Requires Node.js.
+
+    npm install
+    npx playwright install chromium
+    node consent-test.js --url https://www.ajc.com/ --wait 65

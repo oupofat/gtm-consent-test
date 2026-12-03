@@ -1,0 +1,45 @@
+name: OneTrust consent test
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Page to test
+        default: https://www.ajc.com/
+        required: true
+      wait:
+        description: Seconds to watch each run (65 catches the Meta 30s/60s timer tags)
+        default: '65'
+        required: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install
+        run: |
+          npm install
+          npx playwright install --with-deps chromium
+
+      - name: Run consent test
+        env:
+          TEST_URL: ${{ inputs.url }}
+          TEST_WAIT: ${{ inputs.wait }}
+        run: node consent-test.js --url "$TEST_URL" --wait "$TEST_WAIT"
+
+      - name: Save results and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: consent-test-results
+          path: |
+            results-*.json
+            screenshots/
+          if-no-files-found: ignore
