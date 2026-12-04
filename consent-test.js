@@ -102,6 +102,15 @@ async function runOnce(mode) {
   await page.evaluate(m => (m === 'in' ? window.OneTrust.AllowAll() : window.OneTrust.RejectAll()), mode);
   await page.waitForTimeout(3000);
 
+  // ajc.com is opt-out by default, so every tag already ran on that first page
+  // view, before the choice. Note those cookies, then clear everything except
+  // OneTrust's own consent cookies, so the cookie results below only show what
+  // gets set AFTER the visitor's choice.
+  const preChoice = (await context.cookies()).map(c => ({ name: c.name, domain: c.domain.replace(/^\./, '') }));
+  const consentCookies = (await context.cookies()).filter(c => /^(Optanon|OneTrust)|^usprivacy$/i.test(c.name));
+  await context.clearCookies();
+  if (consentCookies.length) await context.addCookies(consentCookies);
+
   // Step 2: reload with that consent saved, and record every request from here on
   const hosts = new Set();
   const counts = {};
@@ -149,7 +158,7 @@ async function runOnce(mode) {
   const saved = readSavedConsent(rawCookies);
   await browser.close();
   const { loaders, wrappers } = attributeRequests(requests, urlFrames);
-  return { hosts, counts, activeGroups, cookies, saved, signals, loaders, wrappers, analytics };
+  return { hosts, counts, activeGroups, cookies, saved, signals, loaders, wrappers, analytics, preChoice };
 }
 
 // ---------- what loaded each request ----------
@@ -569,8 +578,9 @@ function cookieReport(optIn, optOut) {
   const key = c => `${c.name}|${c.domain}`;
   const inKeys = new Set(optIn.cookies.map(key));
   const outKeys = new Set(optOut.cookies.map(key));
+  const preKeys = new Set((optOut.preChoice || []).map(key));
   const all = new Map();
-  [...optIn.cookies, ...optOut.cookies].forEach(c => all.set(key(c), c));
+  [...optIn.cookies, ...optOut.cookies, ...(optOut.preChoice || [])].forEach(c => all.set(key(c), c));
   const ad = [], other = [];
   for (const [k, c] of all) {
     const row = {
@@ -579,6 +589,7 @@ function cookieReport(optIn, optOut) {
       tag: cookieOwner(c),
       'opted in': inKeys.has(k) ? 'set' : '-',
       'opted out': outKeys.has(k) ? 'set' : '-',
+      'first page view': preKeys.has(k) ? 'set' : '-',
     };
     (row.tag ? ad : other).push(row);
   }
@@ -722,7 +733,7 @@ function savedConsentRows(optIn, optOut) {
   for (const r of cookies.ad) {
     const ungated = Object.keys(KNOWN_UNGATED).includes(r.tag);
     const res = r['opted out'] !== 'set' ? 'blocked' : ungated ? 'set (known ungated)' : 'set when opted out';
-    csvRows.push(['Ad cookie', r.cookie, r.domain, r.tag, 'GTM ad tag', r['opted in'], r['opted out'], '', res]);
+    csvRows.push(['Ad cookie', r.cookie, r.domain, r.tag, 'GTM ad tag', r['opted in'], r['opted out'], '', res + (r['first page view'] === 'set' ? ' (also set on first page view, before the choice)' : '')]);
   }
   for (const v of extra.vendors) {
     csvRows.push(['Still running when opted out', v.vendor, v.hosts.join(' '), v.vendor, v.category, '', 'called', v.requests, v.cookies.length ? 'cookies: ' + v.cookies.join(' ') : 'no cookies', v.loadedBy]);
@@ -808,17 +819,17 @@ function savedConsentRows(optIn, optOut) {
       failures ? `**${failures} gated tag group(s) fired when opted out.**` : `**No gated ad tags fired when opted out.**`,
       ``,
       `### Ad cookies`,
-      `Cookies from the gated ad tags. When opted out, these should not be set.`,
+      `Cookies from the gated ad tags. "Opted out" only counts cookies set AFTER the visitor chose Reject All (the test clears everything except OneTrust's consent cookies after the choice). "First page view" shows what was already set on the visitor's first page, before any choice, since ajc.com is opt-out by default.`,
       ``,
-      `| Cookie | Domain | Tag | Opted in | Opted out | Result |`,
-      `|---|---|---|---|---|---|`,
+      `| Cookie | Domain | Tag | First page view | Opted in | Opted out | Result |`,
+      `|---|---|---|---|---|---|---|`,
       ...cookies.ad.map(r => {
         const ungated = Object.keys(KNOWN_UNGATED).includes(r.tag);
         const res = r['opted out'] !== 'set' ? '✅ blocked' : ungated ? 'set (known ungated)' : '❌ set when opted out';
-        return `| \`${r.cookie}\` | ${r.domain} | ${r.tag} | ${r['opted in']} | ${r['opted out']} | ${res} |`;
+        return `| \`${r.cookie}\` | ${r.domain} | ${r.tag} | ${r['first page view']} | ${r['opted in']} | ${r['opted out']} | ${res} |`;
       }),
       ``,
-      adCookiesLeft.length ? `**${adCookiesLeft.length} ad cookie(s) set when opted out.**` : `**No ad cookies set when opted out.**`,
+      (adCookiesLeft.length ? `**${adCookiesLeft.length} ad cookie(s) set after opting out.**` : `**No ad cookies set after opting out.**`) + ` ${cookies.ad.filter(r => r['first page view'] === 'set').length} ad cookie(s) were already set on the first page view, before the choice.`,
       ``,
       `<details><summary>All other cookies (${cookies.other.length}): ajc.com, OneTrust, analytics, ad stack outside GTM</summary>`,
       ``,
