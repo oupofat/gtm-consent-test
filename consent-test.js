@@ -89,15 +89,15 @@ async function runOnce(mode) {
   const counts = {};
   const requests = []; // { url, host, frameUrl, inMainFrame }
 
-  // Chrome's own record of which script or page started each request
-  const urlInitiator = {};
-  const idInitiator = {};
+  // Chrome's own record of which scripts were on the call stack for each request
+  const urlFrames = {};
+  const idFrames = {};
   const cdp = await context.newCDPSession(page);
   await cdp.send('Network.enable');
   cdp.on('Network.requestWillBeSent', p => {
-    // a redirect keeps the same requestId, so it inherits the first hop's initiator
-    if (!idInitiator[p.requestId]) idInitiator[p.requestId] = initiatorUrl(p.initiator);
-    if (idInitiator[p.requestId] && !urlInitiator[p.request.url]) urlInitiator[p.request.url] = idInitiator[p.requestId];
+    // a redirect keeps the same requestId, so it inherits the first hop's stack
+    if (!idFrames[p.requestId]) idFrames[p.requestId] = initiatorFrames(p.initiator);
+    if (idFrames[p.requestId].length && !urlFrames[p.request.url]) urlFrames[p.request.url] = idFrames[p.requestId];
   });
 
   page.on('request', req => {
@@ -127,28 +127,54 @@ async function runOnce(mode) {
   const cookies = rawCookies.map(c => ({ name: c.name, domain: c.domain.replace(/^\./, '') }));
   const saved = readSavedConsent(rawCookies);
   await browser.close();
-  const loaders = attributeRequests(requests, urlInitiator);
-  return { hosts, counts, activeGroups, cookies, saved, signals, loaders };
+  const { loaders, wrappers } = attributeRequests(requests, urlFrames);
+  return { hosts, counts, activeGroups, cookies, saved, signals, loaders, wrappers };
 }
 
 // ---------- what loaded each request ----------
-// The script that started a request, from Chrome's initiator record.
-// Site code can wrap fetch / XHR (error monitoring does this), which puts the
-// site's own file on top of every call stack. So prefer the first frame from a
-// third party script; only fall back to the site's file when nothing else is there.
-function initiatorUrl(init) {
-  if (!init) return '';
+// Every script on the call stack when a request started (top first),
+// from Chrome's initiator record. Falls back to the page that asked for it.
+function initiatorFrames(init) {
+  if (!init) return [];
   const frames = [];
   let stack = init.stack;
   while (stack) {
-    for (const cf of stack.callFrames || []) if (cf.url && !cf.url.startsWith('chrome-extension')) frames.push(cf.url);
+    for (const cf of stack.callFrames || []) {
+      if (cf.url && !cf.url.startsWith('chrome-extension') && frames[frames.length - 1] !== cf.url) frames.push(cf.url);
+    }
     stack = stack.parent;
   }
-  const isFirstParty = u => {
-    try { const h = new URL(u).hostname; return matches(h, FIRST_PARTY) || h.endsWith('arc-cdn.net'); } catch (_) { return false; }
-  };
-  const thirdParty = frames.find(u => !isFirstParty(u));
-  return thirdParty || frames[0] || init.url || '';
+  if (!frames.length && init.url) frames.push(init.url);
+  return frames;
+}
+
+const isFirstPartyUrl = u => {
+  try { const h = new URL(u).hostname; return matches(h, FIRST_PARTY) || h.endsWith('arc-cdn.net'); } catch (_) { return false; }
+};
+
+// Scripts that wrap fetch / XHR / sendBeacon (error monitoring, ad wrappers)
+// end up on top of the stack for requests to lots of unrelated hosts.
+// Any script that's on top for 15+ different destination hosts, and isn't
+// one of the known owners (GTM, GPT, Prebid...), is treated as a wrapper.
+function findWrappers(requests, urlFrames) {
+  const hostsByTop = {};
+  for (const r of requests) {
+    const frames = urlFrames[(r.url || '').split('#')[0]];
+    if (!frames || frames.length < 2) continue;
+    const top = frames[0];
+    (hostsByTop[top] = hostsByTop[top] || new Set()).add(r.host);
+  }
+  return new Set(Object.entries(hostsByTop)
+    .filter(([url, hs]) => hs.size >= 15 && !ROOT_LABELS.test(loaderName(url)))
+    .map(([url]) => url));
+}
+
+// Pick the script that really sent a request: skip wrappers and the site's own
+// files when a third party script is further down the stack.
+function pickSender(frames, wrappers) {
+  if (!frames || !frames.length) return '';
+  const usable = frames.filter(u => !wrappers.has(u));
+  return usable.find(u => !isFirstPartyUrl(u)) || usable[0] || frames[0];
 }
 
 // A readable name for the script or iframe that loaded something
@@ -165,15 +191,19 @@ function loaderName(url) {
   if (h.endsWith('amazon-adsystem.com')) return 'Amazon ads (apstag)';
   if (h.endsWith('cookielaw.org') || h.endsWith('onetrust.com')) return 'OneTrust';
   if (matches(h, FIRST_PARTY) || h.endsWith('arc-cdn.net')) return 'AJC site code (' + (p.split('/').pop() || h) + ')';
-  return h;
+  const file = u.pathname.split('/').pop();
+  return file ? `${h}/${file.slice(0, 40)}` : h;
 }
 
 // Labels that mean we've reached the thing that owns the request
 const ROOT_LABELS = /^(Google Tag Manager|Google tag|Google Ad Manager|Aditude|Prebid|Amazon ads|OneTrust|AJC site code)/;
 
 // For each host, which loader its requests came in through
-function attributeRequests(requests, urlInitiator) {
+function attributeRequests(requests, urlFrames) {
   const strip = u => (u || '').split('#')[0];
+  const wrappers = findWrappers(requests, urlFrames);
+  const urlInitiator = {};
+  for (const [url, frames] of Object.entries(urlFrames)) urlInitiator[strip(url)] = pickSender(frames, wrappers);
   const rootOf = (url) => {
     let cur = strip(url), last = '', hops = 0;
     while (cur && hops++ < 15) {
@@ -203,7 +233,13 @@ function attributeRequests(requests, urlInitiator) {
     byHost[r.host] = byHost[r.host] || {};
     byHost[r.host][via] = (byHost[r.host][via] || 0) + 1;
   }
-  return byHost;
+  // describe each wrapper: what it is, what loaded it, how many hosts it sat in front of
+  const wrapperInfo = [...wrappers].map(url => ({
+    script: url.split('?')[0],
+    name: loaderName(url),
+    loadedBy: rootOf(urlInitiator[strip(url)] || ''),
+  }));
+  return { loaders: byHost, wrappers: wrapperInfo };
 }
 
 // Top loaders for a set of hosts, as "Google Ad Manager (GPT) 120, iframe: ... 4"
@@ -519,6 +555,9 @@ function savedConsentRows(optIn, optOut) {
   console.log(`Unlabeled third party hosts: ${extra.unlabeled.length}. Full list in the results file.`);
 
   const sigRows = signalRows(optIn, optOut);
+  console.log('\n=== SCRIPTS WRAPPING NETWORK CALLS (skipped when finding who loaded what) ===');
+  console.log(optOut.wrappers.length ? optOut.wrappers.map(w => `  ${w.script}  (loaded by ${w.loadedBy})`).join('\n') : '  (none found)');
+
   console.log('\n=== PRIVACY SIGNALS THE AD STACK CAN READ ===');
   console.table(sigRows.map(r => ({ signal: r.signal, 'opted in': r.in, 'opted out': r.out })));
 
@@ -541,6 +580,7 @@ function savedConsentRows(optIn, optOut) {
     stillRunningWhenOptedOut: extra,
     privacySignals: { optedIn: optIn.signals, optedOut: optOut.signals },
     loadedByHostWhenOptedOut: optOut.loaders,
+    wrapperScriptsWhenOptedOut: optOut.wrappers,
   }, null, 2));
 
   console.log(`\nFull host lists saved to ${outFile}`);
@@ -612,6 +652,13 @@ function savedConsentRows(optIn, optOut) {
       `| Signal | Opted in | Opted out | What it is |`,
       `|---|---|---|---|`,
       ...sigRows.map(r => `| ${r.signal} | ${r.in} | ${r.out} | ${r.why} |`),
+      ``,
+      `### Scripts wrapping network calls`,
+      `These scripts sit in front of requests to many unrelated sites (usually error monitoring or an ad wrapper). The **Loaded by** columns skip past them to the script that really sent each request.`,
+      ``,
+      ...(optOut.wrappers.length
+        ? optOut.wrappers.map(w => `* \`${w.script}\` (loaded by ${w.loadedBy})`)
+        : ['* None found']),
       ``,
       `### Gated ad tags`,
       `| Tag | Opted in | Opted out | Result | Loaded by (opted out) |`,
