@@ -11,6 +11,10 @@ on:
         description: Seconds to watch each run (65 catches the Meta 30s/60s timer tags)
         default: '65'
         required: true
+      geo:
+        description: Pretend the visitor is from here (example us,ca for California). Leave blank for the server's real location.
+        default: ''
+        required: false
 
 jobs:
   test:
@@ -32,7 +36,8 @@ jobs:
         env:
           TEST_URL: ${{ inputs.url }}
           TEST_WAIT: ${{ inputs.wait }}
-        run: node consent-test.js --url "$TEST_URL" --wait "$TEST_WAIT"
+          TEST_GEO: ${{ inputs.geo }}
+        run: node consent-test.js --url "$TEST_URL" --wait "$TEST_WAIT" --geo "$TEST_GEO"
 
       - name: Save results and screenshots
         if: always()

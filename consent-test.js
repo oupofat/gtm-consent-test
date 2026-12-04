@@ -23,6 +23,17 @@ const arg = (name, def) => {
 const URL_TO_TEST = arg('--url', 'https://www.ajc.com/');
 const WAIT_SECONDS = Number(arg('--wait', '20')); // Meta 30s/60s timer tags need --wait 65
 const HEADED = args.includes('--headed');
+// Pretend to be a visitor from a location, e.g. --geo us,ca for California.
+// Uses OneTrust's geolocationResponse (set before its script runs) plus the otgeo test parameter.
+const GEO = arg('--geo', '').trim().toLowerCase();
+const pageUrl = () => {
+  if (!GEO) return URL_TO_TEST;
+  // keep the comma unencoded (otgeo=us,ca), the way OneTrust documents it
+  const u = new URL(URL_TO_TEST);
+  u.searchParams.delete('otgeo');
+  const base = u.toString();
+  return base + (base.includes('?') ? '&' : '?') + 'otgeo=' + GEO.replace(/[^a-z,]/g, '');
+};
 
 // Hosts for the GTM tags that should now wait for Targeting consent.
 // Matched as "host ends with" so subdomains count.
@@ -69,10 +80,17 @@ async function runOnce(mode) {
     viewport: { width: 1366, height: 900 },
     userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   });
+  if (GEO) {
+    await context.addInitScript(geo => {
+      const [country, state] = geo.split(',').map(x => (x || '').trim().toUpperCase());
+      window.OneTrust = window.OneTrust || {};
+      window.OneTrust.geolocationResponse = { countryCode: country, stateCode: state || '' };
+    }, GEO);
+  }
   const page = await context.newPage();
 
   // Step 1: load the page and set consent through OneTrust
-  const resp = await page.goto(URL_TO_TEST, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  const resp = await page.goto(pageUrl(), { waitUntil: 'domcontentloaded', timeout: 60000 });
   try {
     await page.waitForFunction(() => window.OneTrust && typeof window.OneTrust.AllowAll === 'function', null, { timeout: 30000 });
   } catch (_) {
@@ -402,10 +420,12 @@ function signalRows(optIn, optOut) {
 function readSavedConsent(rawCookies) {
   const oc = rawCookies.find(c => c.name === 'OptanonConsent');
   const closed = rawCookies.find(c => c.name === 'OptanonAlertBoxClosed');
-  if (!oc) return { found: false, groups: {}, raw: '', bannerClosed: !!closed };
+  if (!oc) return { found: false, groups: {}, raw: '', bannerClosed: !!closed, geolocation: '' };
   let value = oc.value;
   try { value = decodeURIComponent(value); } catch (_) {}
   const m = value.match(/(?:^|&)groups=([^&]*)/);
+  const g = value.match(/(?:^|&)geolocation=([^&]*)/);
+  const geolocation = g ? g[1].replace(';', ', ') : '';
   const groups = {};
   if (m) {
     for (const part of m[1].split(',')) {
@@ -413,7 +433,7 @@ function readSavedConsent(rawCookies) {
       if (id) groups[id] = state === '1' ? 'on' : state === '0' ? 'off' : state;
     }
   }
-  return { found: true, groups, raw: m ? m[1] : '', bannerClosed: !!closed };
+  return { found: true, groups, raw: m ? m[1] : '', bannerClosed: !!closed, geolocation };
 }
 
 // Known OneTrust group names on ajc.com
@@ -572,6 +592,7 @@ function printRun(label, run) {
   console.log(`\n=== ${label} ===`);
   console.log(`OnetrustActiveGroups: ${run.activeGroups}`);
   console.log(`Targeting (4xOT) active: ${String(run.activeGroups).includes('4xOT') ? 'YES' : 'NO'}`);
+  console.log(`OneTrust location: ${run.saved.geolocation || 'unknown'}`);
   console.log(run.saved.found
     ? `Saved in OptanonConsent cookie: ${run.saved.raw}`
     : 'OptanonConsent cookie: NOT FOUND');
@@ -591,7 +612,7 @@ function savedConsentRows(optIn, optOut) {
 }
 
 (async () => {
-  console.log(`Testing ${URL_TO_TEST} (waiting ${WAIT_SECONDS}s per run)`);
+  console.log(`Testing ${pageUrl()} (waiting ${WAIT_SECONDS}s per run)${GEO ? ', as a visitor from ' + GEO : ''}`);
 
   const optIn = await runOnce('in');
   printRun('OPTED IN', optIn);
@@ -658,7 +679,9 @@ function savedConsentRows(optIn, optOut) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const outFile = path.join(__dirname, `results-${stamp}.json`);
   fs.writeFileSync(outFile, JSON.stringify({
-    url: URL_TO_TEST,
+    url: pageUrl(),
+    geo: GEO || null,
+    oneTrustLocation: { optedIn: optIn.saved.geolocation, optedOut: optOut.saved.geolocation },
     waitSeconds: WAIT_SECONDS,
     optedIn: { activeGroups: optIn.activeGroups, hosts: [...optIn.hosts].sort() },
     optedOut: { activeGroups: optOut.activeGroups, hosts: [...optOut.hosts].sort() },
@@ -724,7 +747,8 @@ function savedConsentRows(optIn, optOut) {
     const md = [
       `## OneTrust consent test`,
       `**Page:** ${URL_TO_TEST}  `,
-      `**Watched for:** ${WAIT_SECONDS}s per run`,
+      `**Watched for:** ${WAIT_SECONDS}s per run  `,
+      `**Location:** ${GEO ? 'set to ' + GEO.toUpperCase() + ' for this test; ' : ''}OneTrust saw the visitor as ${optOut.saved.geolocation || optIn.saved.geolocation || 'unknown'}`,
       ``,
       `| | OnetrustActiveGroups | Targeting (4xOT) |`,
       `|---|---|---|`,

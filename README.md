@@ -8,7 +8,7 @@ It loads a page twice in a fresh browser, once opted in through OneTrust and onc
 
 1. Open the **Actions** tab in this repo.
 2. Click **OneTrust consent test** on the left.
-3. Click **Run workflow**. Change the page or wait time if you want, then click the green **Run workflow** button.
+3. Click **Run workflow**. Change the page or wait time if you want. To test as a visitor from a specific place, put it in **geo**, for example `us,ca` for California (leave it blank to use GitHub's server location). Then click the green **Run workflow** button.
 4. When the run finishes (a few minutes), click it to see the results table. To download the spreadsheet, scroll to **Artifacts** at the bottom and click **consent-test-results**. It downloads a zip with `consent-report-*.csv` (opens in Excel), the full host lists and the screenshots.
 
 A red X on the run means at least one gated ad tag fired when opted out.
