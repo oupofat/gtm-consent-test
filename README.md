@@ -25,6 +25,7 @@ A red X on the run means at least one gated ad tag fired when opted out.
 5. **Ad cookies** lists every cookie set by the gated ad tags. ✅ blocked means it was not set when opted out. ❌ means it was still set.
 6. **Known ungated** lists tags we already know aren't gated yet (some Floodlight tags and Pressboard). These are for information only.
 7. **Still running when opted out** lists every other third party vendor that was still called after opting out, grouped as ad serving, header bidding and cookie sync, or analytics. These are outside this GTM change. Some may be allowed, so treat it as a list to review. Hosts not in the vendor list show under **Unlabeled**. The **Loaded by** column shows what brought each one onto the page (for example Google Tag Manager, Google Ad Manager, Prebid, AJC site code, or an iframe).
+8. **Analytics detail** shows what Amplitude and Google Analytics actually sent in each run: script loads versus data, event names, which kind of ID was attached (never the value), and Google's consent flag.
 
 ## Before and after
 

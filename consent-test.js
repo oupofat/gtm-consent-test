@@ -88,6 +88,7 @@ async function runOnce(mode) {
   const hosts = new Set();
   const counts = {};
   const requests = []; // { url, host, frameUrl, inMainFrame }
+  const analytics = []; // Amplitude and Google Analytics requests, decoded
 
   // Chrome's own record of which scripts were on the call stack for each request
   const urlFrames = {};
@@ -108,6 +109,8 @@ async function runOnce(mode) {
       const frame = req.frame();
       const inMainFrame = frame === page.mainFrame();
       requests.push({ url: req.url(), host: h, frameUrl: inMainFrame ? '' : frame.url(), inMainFrame });
+      const a = describeAnalytics(req, h);
+      if (a) analytics.push(a);
     } catch (_) {}
   });
   await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 });
@@ -128,7 +131,7 @@ async function runOnce(mode) {
   const saved = readSavedConsent(rawCookies);
   await browser.close();
   const { loaders, wrappers } = attributeRequests(requests, urlFrames);
-  return { hosts, counts, activeGroups, cookies, saved, signals, loaders, wrappers };
+  return { hosts, counts, activeGroups, cookies, saved, signals, loaders, wrappers, analytics };
 }
 
 // ---------- what loaded each request ----------
@@ -281,6 +284,85 @@ async function readPrivacySignals(page) {
 }
 
 // Plain language rows for the signals table
+// ---------- what Amplitude and Google Analytics actually send ----------
+// Records the kind of request, the event names, whether an ID was attached
+// (yes/no only, never the value), and Google's consent flag (gcs).
+function describeAnalytics(req, host) {
+  const isAmp = matches(host, ['amplitude.com']);
+  const isGA = matches(host, ['google-analytics.com', 'analytics.google.com']) ||
+    (host.endsWith('googletagmanager.com') && /\/g\/collect/.test(req.url()));
+  if (!isAmp && !isGA) return null;
+  let u;
+  try { u = new URL(req.url()); } catch (_) { return null; }
+  const vendor = isAmp ? 'Amplitude' : 'Google Analytics';
+  const endpoint = host + u.pathname;
+  const type = req.resourceType();
+  if (type === 'script' || /\.js$/.test(u.pathname)) {
+    return { vendor, kind: 'script load', endpoint, events: [], ids: '', consent: '' };
+  }
+  let body = '';
+  try { body = req.postData() || ''; } catch (_) {}
+  const events = [];
+  let ids = 'no';
+  let consent = '';
+
+  if (isAmp) {
+    // HTTP API v2 is JSON {events:[...]}; the older endpoint posts e=[...]
+    let list = [];
+    const tryJson = s => { try { return JSON.parse(s); } catch (_) { return null; } };
+    const j = tryJson(body);
+    if (j && Array.isArray(j.events)) list = j.events;
+    else if (Array.isArray(j)) list = j;
+    else {
+      const e = new URLSearchParams(body).get('e');
+      const parsed = e && tryJson(e);
+      if (Array.isArray(parsed)) list = parsed;
+    }
+    for (const ev of list) {
+      if (ev && ev.event_type) events.push(ev.event_type);
+      if (ev && (ev.device_id || ev.user_id)) ids = [ev.device_id ? 'device id' : '', ev.user_id ? 'user id' : ''].filter(Boolean).join(' + ');
+    }
+    if (!list.length) return { vendor, kind: body ? 'other call' : 'config / other call', endpoint, events: [], ids: '', consent: '' };
+  } else {
+    // GA4: one hit in the query string, or several hits as lines in the body
+    const hits = [u.searchParams];
+    for (const line of body.split('\n')) if (line.includes('en=')) hits.push(new URLSearchParams(line));
+    for (const p of hits) {
+      if (p.get('en')) events.push(p.get('en'));
+    }
+    if (u.searchParams.get('cid') || u.searchParams.get('_p')) ids = 'client id';
+    consent = u.searchParams.get('gcs') || '';
+  }
+  return { vendor, kind: 'data sent', endpoint, events: [...new Set(events)], ids, consent };
+}
+
+// GA consent mode: G1xy, where x = ad storage and y = analytics storage (1 granted, 0 denied)
+function gcsText(gcs) {
+  const m = /^G1([01-])([01-])$/.exec(gcs || '');
+  if (!m) return gcs || '-';
+  const s = c => (c === '1' ? 'granted' : c === '0' ? 'denied' : 'not set');
+  return `${gcs} (ads ${s(m[1])}, analytics ${s(m[2])})`;
+}
+
+// Group the analytics requests of one run into rows
+function analyticsRows(run) {
+  const rows = {};
+  for (const a of run.analytics) {
+    const k = `${a.vendor}|${a.kind}|${a.endpoint}`;
+    const r = rows[k] = rows[k] || { vendor: a.vendor, kind: a.kind, endpoint: a.endpoint, count: 0, events: new Set(), ids: new Set(), consent: new Set() };
+    r.count++;
+    a.events.forEach(e => r.events.add(e));
+    if (a.ids) r.ids.add(a.ids);
+    if (a.consent) r.consent.add(a.consent);
+  }
+  return Object.values(rows).map(r => ({
+    vendor: r.vendor, kind: r.kind, endpoint: r.endpoint, count: r.count,
+    events: [...r.events].join(', ') || '-',
+    ids: [...r.ids].join(', ') || '-',
+    consent: [...r.consent].map(gcsText).join(', ') || '-',
+  })).sort((a, b) => a.vendor.localeCompare(b.vendor) || a.kind.localeCompare(b.kind));
+}
+
 function signalRows(optIn, optOut) {
   const usp = s => {
     if (!s.usp) return 'not on page';
@@ -555,6 +637,12 @@ function savedConsentRows(optIn, optOut) {
   console.log(`Unlabeled third party hosts: ${extra.unlabeled.length}. Full list in the results file.`);
 
   const sigRows = signalRows(optIn, optOut);
+  const anIn = analyticsRows(optIn), anOut = analyticsRows(optOut);
+  console.log('\n=== ANALYTICS DETAIL: OPTED IN ===');
+  console.table(anIn);
+  console.log('\n=== ANALYTICS DETAIL: OPTED OUT ===');
+  console.table(anOut);
+
   console.log('\n=== SCRIPTS WRAPPING NETWORK CALLS (skipped when finding who loaded what) ===');
   console.log(optOut.wrappers.length ? optOut.wrappers.map(w => `  ${w.script}  (loaded by ${w.loadedBy})`).join('\n') : '  (none found)');
 
@@ -581,6 +669,7 @@ function savedConsentRows(optIn, optOut) {
     privacySignals: { optedIn: optIn.signals, optedOut: optOut.signals },
     loadedByHostWhenOptedOut: optOut.loaders,
     wrapperScriptsWhenOptedOut: optOut.wrappers,
+    analyticsDetail: { optedIn: anIn, optedOut: anOut },
   }, null, 2));
 
   console.log(`\nFull host lists saved to ${outFile}`);
@@ -589,6 +678,13 @@ function savedConsentRows(optIn, optOut) {
   const csvRows = [['Section', 'Name', 'Domain or host', 'Tag or vendor', 'Category', 'Opted in', 'Opted out', 'Requests when opted out', 'Result', 'Loaded by (opted out)']];
   for (const r of savedConsentRows(optIn, optOut)) {
     csvRows.push(['Saved consent', r.group, 'OptanonConsent cookie', r.name, 'OneTrust', r['opted in'], r['opted out'], '', r.check.replace(/^[^a-z]+/i, ''), '']);
+  }
+  for (const [label, list] of [['opted in', anIn], ['opted out', anOut]]) {
+    for (const r of list) {
+      csvRows.push(['Analytics detail', r.vendor, r.endpoint, r.vendor, r.kind,
+        label === 'opted in' ? `${r.count} request(s)` : '', label === 'opted out' ? `${r.count} request(s)` : '', '',
+        `events: ${r.events}; ids: ${r.ids}; consent: ${r.consent}`, '']);
+    }
   }
   for (const r of sigRows) {
     csvRows.push(['Privacy signal', r.signal, '', '', 'Signal', r.in, r.out, '', r.why, '']);
@@ -652,6 +748,23 @@ function savedConsentRows(optIn, optOut) {
       `| Signal | Opted in | Opted out | What it is |`,
       `|---|---|---|---|`,
       ...sigRows.map(r => `| ${r.signal} | ${r.in} | ${r.out} | ${r.why} |`),
+      ``,
+      `### Analytics detail`,
+      `What Amplitude and Google Analytics actually sent in each run. "script load" only downloads the library. "data sent" carries events. "IDs attached" shows which kind of ID was included (or no), never the value. For Google, the consent flag shows whether ads and analytics storage were granted or denied.`,
+      ``,
+      `**Opted out**`,
+      ``,
+      `| Vendor | Kind | Endpoint | Requests | Events | IDs attached | Consent flag |`,
+      `|---|---|---|---|---|---|---|`,
+      ...(anOut.length ? anOut.map(r => `| ${r.vendor} | ${r.kind} | ${r.endpoint} | ${r.count} | ${r.events} | ${r.ids} | ${r.consent} |`) : ['| none | | | | | | |']),
+      ``,
+      `<details><summary>Opted in, for comparison</summary>`,
+      ``,
+      `| Vendor | Kind | Endpoint | Requests | Events | IDs attached | Consent flag |`,
+      `|---|---|---|---|---|---|---|`,
+      ...(anIn.length ? anIn.map(r => `| ${r.vendor} | ${r.kind} | ${r.endpoint} | ${r.count} | ${r.events} | ${r.ids} | ${r.consent} |`) : ['| none | | | | | | |']),
+      ``,
+      `</details>`,
       ``,
       `### Scripts wrapping network calls`,
       `These scripts sit in front of requests to many unrelated sites (usually error monitoring or an ad wrapper). The **Loaded by** columns skip past them to the script that really sent each request.`,
